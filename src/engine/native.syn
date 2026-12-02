@@ -8726,8 +8726,10 @@ function createTracer(binder: Binder, linker: Linker, image: ProgramImage, facts
     }
     function keysAt(traced: FastTraced, shapes: Map<u32, Map<number, intrinsics.Handle | undefined>>, cell: u32, token: number): intrinsics.Handle[] | undefined {
         const graph = traced.graph
-        const keys = heap.enumerableKeys(heap.deref(cell as intrinsics.Handle))
         const allocation = traced.allocations.get(cell)
+        const defined = [...allocation?.accessors?.values() ?? []]
+        const hidden = defined.flatMap(key => [heap.storedAccessorSlotKey(key, false), heap.storedAccessorSlotKey(key, true)])
+        const keys = heap.enumerableKeys(heap.deref(cell as intrinsics.Handle)).filter(key => !defined.includes(key))
         if (!allocation) return keys
         const writes = shapes.get(cell)
         const seen = new Set<number>()
@@ -8741,6 +8743,8 @@ function createTracer(binder: Binder, linker: Linker, image: ProgramImage, facts
                 for (let i = 0; i < countIds(n); i++) {
                     if (!preceding(getRef(n, i))) return false
                 }
+                const accessor = allocation!.accessors?.get(id)
+                if (accessor !== undefined && !keys.includes(accessor)) keys.push(accessor)
                 return true
             }
             if (n.op === NodeOp.param || n.op === NodeOp.apply || n.op === NodeOp.select || rt.calleeSlot(graph, n) >= 0) return false
@@ -8755,7 +8759,7 @@ function createTracer(binder: Binder, linker: Linker, image: ProgramImage, facts
                 return true
             }
             if (key !== undefined) {
-                if (!keys.includes(key)) keys.push(key)
+                if (!hidden.includes(key) && !keys.includes(key)) keys.push(key)
                 return true
             }
             const source = n.op === NodeOp.rt ? getNode(graph, tailOf(graph, getRef(n, 3))) : undefined
@@ -8774,6 +8778,7 @@ function createTracer(binder: Binder, linker: Linker, image: ProgramImage, facts
         const graph = traced.graph
         const start = traced.allocations.get(cell)?.token
         if (start === undefined) return
+        const accessors = traced.allocations.get(cell)!.accessors
         const absent = 0
         const present = 1
         const unknown = 2
@@ -8884,6 +8889,7 @@ function createTracer(binder: Binder, linker: Linker, image: ProgramImage, facts
             const n = getNode(graph, id)
             if (!n) return unknown
             if (n.op === NodeOp.startOf) return entry(getRef(n, 0))
+            if (n.op === NodeOp.after && accessors?.get(id) === key) return present
             if (n.op === NodeOp.after) {
                 const refs: number[] = []
                 for (let i = 0; i < countIds(n); i++) {
@@ -9473,7 +9479,11 @@ function createTracer(binder: Binder, linker: Linker, image: ProgramImage, facts
         foldKnownCalls(traced.graph)
         resolveReads(traced)
         applyPrototypes(traced)
+        const shared = applyAccessors(traced)
         sealStaticClosures(traced)
+        for (const closure of shared) {
+            intrinsics.assert(session.sealed.has(closure), `native: ${traced.graph.name} keeps no slot for accessor ${closure}, but its closure is not static`)
+        }
         spliceTagged(fn, traced)
         unifySlotTypes(traced.graph)
         dropUnobservedAllocations(traced)
@@ -9794,6 +9804,35 @@ function createTracer(binder: Binder, linker: Linker, image: ProgramImage, facts
             copy.flags = (spread ? copy.flags | NodeFlags.spread : copy.flags & ~NodeFlags.spread) as u8
             setNode(graph, id, copy)
         }
+    }
+    function applyAccessors(traced: FastTraced): intrinsics.Handle[] {
+        const graph = traced.graph
+        const shared: intrinsics.Handle[] = []
+        let changed = false
+        for (const [id, n] of nodeEntries(graph)) {
+            if (n.op !== NodeOp.rt || getLiteral(graph, n, 1) !== rt.Op.defineAccessor) continue
+            const holder = freshCellOf(traced, getRef(n, 2))
+            if (holder === undefined) throw `native: ${graph.name} defines an accessor on an object it did not allocate`
+            changed = true
+            const key = getNode(graph, getRef(n, 3))!
+            const allocation = traced.allocations.get(holder)!
+            allocation.accessors ??= new Map()
+            allocation.accessors.set(id, getLiteral(graph, key, 0) as intrinsics.Handle)
+            let token = getOperand(graph, n, 0)
+            for (const half of [4, 5]) {
+                const closure = getNode(graph, getRef(n, half))!
+                const cell = getLiteral(graph, closure, 0) as intrinsics.Handle
+                if (heap.isNullishHandle(cell)) continue
+                if (constantClosure(cell)) {
+                    shared.push(cell)
+                    continue
+                }
+                token = addNode(graph, NodeOp.setProp, [token, getRef(n, 2), { literal: heap.accessorSlotKey(getLiteral(graph, key, 0) as intrinsics.Handle, half === 5) }, getRef(n, half)])
+            }
+            putNode(graph, id, NodeOp.after, [token, getRef(n, 2)])
+        }
+        if (changed) dirtyIndex(graph)
+        return shared
     }
     function applyPrototypes(traced: FastTraced): void {
         const graph = traced.graph
@@ -14857,6 +14896,40 @@ function planShapes(types: ValueTypes, binder: Binder, tracer: Tracer, host: Acc
     function taggableClosure(m: number): boolean {
         return closureObject(types.objects[m])
     }
+    function ownAccessors(state: intrinsics.Handle): intrinsics.Handle[] {
+        const out: intrinsics.Handle[] = []
+        for (let i: u32 = 0; i < heap.ownPropertyCount(state); i++) {
+            const d = heap.FullPropertyDescriptor(heap.resolveHeapCell(heap.ownPropertyAt(state, i)))
+            if (d.flags & (heap.PropFlags.has_getter | heap.PropFlags.has_setter)) out.push(heap.ownPropertyKeyAt(state, i))
+        }
+        return out
+    }
+    function planAccessors(id: string, sig: ShapeSignature, shape: intrinsics.Handle): void {
+        const halves = heap.PropFlags.has_getter | heap.PropFlags.has_setter
+        const stored = (key: intrinsics.Handle, setter: boolean) => sig.fields.some(([k]) => fieldKey(k) === heap.storedAccessorSlotKey(key, setter))
+        const members = sig.members.filter(m => !types.objects[m].constant && !types.objects[m].native && types.objects[m].state !== undefined)
+        for (const m of members) {
+            const state = types.objects[m].state!
+            for (const key of ownAccessors(state)) {
+                const d = heap.FullPropertyDescriptor(heap.resolveHeapCell(heap.getOwnProperty(state, key)))
+                const prior = heap.getOwnProperty(shape, key)
+                if (!prior) {
+                    heap.setAccessorProperty(shape, key, d.slot0 as intrinsics.Handle, d.slot1 as intrinsics.Handle, (d.flags & heap.PropFlags.enumerable) !== 0)
+                    continue
+                }
+                const p = heap.FullPropertyDescriptor(heap.resolveHeapCell(prior))
+                if ((p.flags & halves) !== (d.flags & halves)) throw `native: planned shape ${id} joins objects that hold ${heap.describeKey(key)} differently`
+                if (p.slot0 !== d.slot0 && !stored(key, false)) throw `native: planned shape ${id} joins objects whose getters for ${heap.describeKey(key)} differ`
+                if (p.slot1 !== d.slot1 && !stored(key, true)) throw `native: planned shape ${id} joins objects whose setters for ${heap.describeKey(key)} differ`
+            }
+        }
+        for (const key of ownAccessors(shape)) {
+            for (const m of members) {
+                const own = heap.getOwnProperty(types.objects[m].state!, key)
+                if (!own || !(heap.FullPropertyDescriptor(heap.resolveHeapCell(own)).flags & halves)) throw `native: planned shape ${id} joins objects that hold ${heap.describeKey(key)} differently`
+            }
+        }
+    }
     const shapeTags = planShapeTags(inst, plan, fn => binder.graphOf(fn), fieldKey, sig => sig.members.every(m => !types.objects[m].native || types.objects[m].function !== undefined || taggableClosure(m)))
     if (flags.has('plan')) for (const [id, tag] of shapeTags) console.log('SHAPE-TAG', id, tag)
     for (const id of new Set([...shapeTags.keys(), ...inst.unioned])) {
@@ -14902,6 +14975,7 @@ function planShapes(types: ValueTypes, binder: Binder, tracer: Tracer, host: Acc
             if (readonly) heap.setReadonlyProperty(shape, key, heap.boxF64(0) as intrinsics.Handle)
             else heap.setProperty(shape, key, heap.boxF64(0) as intrinsics.Handle)
         }
+        planAccessors(id, sig, shape)
         const erased = new Set<intrinsics.Handle>()
         for (const member of sig.members) for (const k of types.erasedFields.get(member) ?? []) {
             if (sig.fields.some(([name]) => name === k)) continue
