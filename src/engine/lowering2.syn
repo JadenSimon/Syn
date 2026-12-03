@@ -5,7 +5,7 @@ import * as gn from './graph-node'
 import * as heap from './heap'
 import * as intrinsics from './intrinsics'
 import * as lowering from './lowering'
-import { solvePlacements } from './placement-flow'
+import { armDemand, armPlacements, demanded, solvePlacements, type ArmDemand } from './placement-flow'
 import { flattenRecords } from './records'
 import * as rt from './rt'
 import { indexCheck, primeIndexCheck, verifyGraph, verifyIndex, verifyKinds, verifyLiveIndex, verifyMaintainedIndex, verifyNumberClasses, verifyMemoryOrder, verifyOrderingSlots, verifySlotBounds, verifyTailEffects, verifyTokenSelects } from './verify'
@@ -22,7 +22,7 @@ import {
     withOperand,
     retypeNode, type TypeOperand, isNullishValue, floatLiteral, sameSlotBits, indexedUsers, userCount, indexedPreds, predCount, indexedSuccessors, blockOps, isIndexed, inboundVersion, holderOf, useSlot,
     type NodeSpace,
-    armOrBodySlot, orderRegions, childRegion, type RegionTree, allNodes, someNode, countNodes, nodeEntries, nodeIds,
+    armOrBodySlot, orderRegions, within, childRegion, type RegionTree, allNodes, someNode, countNodes, nodeEntries, nodeIds,
     OrderedValues, graphIndex, dirtyIndex, pushBlockParams, setBlockBody, setBlockConst, setBlockParam, setBlockParams,
     tailOf, blockTargets, type SelectPath, type TailPosition, tailPositions, mapTailPositions, tailRoots, stronglyConnected, type GraphLoops, graphLoops, reachesNode, demandUntil,
 } from './graph-node'
@@ -2825,6 +2825,7 @@ export function inlineBlocks(g: Graph) {
                         next = i
                     }
                     if (arms > 1) {
+                        assert(armDemand(g, at, new Map()).every.has(site), `inlined ${site}: select %${at} in B${block.id} shares it with an arm that never uses it`)
                         body = at
                         bodyParent = parent
                         bodySlot = slot
@@ -4810,6 +4811,33 @@ function optimizeValueGraph(g: Graph, costs: lowering.TargetCosts) {
                     && p.path.length === q.path.length && p.path.every(([select, arm], j) => q.path[j][0] === select && q.path[j][1] === arm)
             })
         }
+        function sharedArm(n: GraphNode): number {
+            if (countIds(n) !== 3) return 0
+            if (!getRef(n, 0)) return 0
+            for (const a of [1, 2]) {
+                const x = getRef(n, a)
+                if (!x) continue
+                const inner = getNode(g, getRef(n, 3 - a))
+                if (inner?.op !== NodeOp.select) continue
+                if (countIds(inner) !== 3) continue
+                if (!getRef(inner, 0)) continue
+                let b = 1
+                if (getRef(inner, b) !== x) b = 2
+                if (getRef(inner, b) !== x) continue
+                const c1 = getNode(g, getRef(n, 0))!
+                const c2 = getNode(g, getRef(inner, 0))!
+                if (!CompareOps.has(c1.op)) continue
+                if (!CompareOps.has(c2.op)) continue
+                if (comparesFloats(g, c1)) continue
+                if (comparesFloats(g, c2)) continue
+                if (!speculates(getRef(inner, 0), getRef(n, 0))) continue
+                const first = a === 1 ? getRef(n, 0) : addCopy(g, c1, getOperands(g, c1), InverseCompare.get(c1.op)!)
+                const second = b === 1 ? getRef(inner, 0) : addCopy(g, c2, getOperands(g, c2), InverseCompare.get(c2.op)!)
+                const either = addCopy(g, c2, [first, second], NodeOp.or)
+                return addCopy(g, n, [either, x, getOperand(g, inner, 3 - b)], NodeOp.select)
+            }
+            return 0
+        }
         let vanishes: ((block: GraphBlock, value: number, valueLiteral: number, tag: number, tagLiteral: number) => boolean) | undefined
         function agree(x: number, xk: number, y: number, yk: number, tag: number, held: number, depth: number): boolean {
             if (x && getNode(g, x)!.op === NodeOp.literal) {
@@ -4886,6 +4914,11 @@ function optimizeValueGraph(g: Graph, costs: lowering.TargetCosts) {
             }
             if (sameArms(n)) {
                 r.set(id, getRef(n, 2))
+                continue
+            }
+            const joined = sharedArm(n)
+            if (joined) {
+                r.set(id, joined)
                 continue
             }
             const filled = filledArm(g, n)
@@ -9528,20 +9561,30 @@ function optimizeValueGraph(g: Graph, costs: lowering.TargetCosts) {
         function scanCover(b: GraphBlock, deep: boolean, onStore?: (id: number, store: GraphNode, cover: Cover) => void): Cover | undefined {
             const order = blockOrder(g, b)
             const branches = !!findValues(b.id, NodeOp.select)?.length
-            const regions = orderRegions(g, branches ? order : [])
+            const [regions, demands] = armPlacements(g, branches ? order : [])
             const placed = new Map<number, number[]>()
             let k = order.length - 1
             while (k >= 0) {
                 const id = order[k]
                 k--
-                const region = branches ? regions.of.get(id) : 0
-                if (region === undefined) continue
-                const list = placed.get(region)
-                if (list) list.push(id)
-                else placed.set(region, [id])
+                const at = branches ? demands.get(id) : [0]
+                if (at === undefined) continue
+                for (const region of at) {
+                    const list = placed.get(region)
+                    if (list) list.push(id)
+                    else placed.set(region, [id])
+                }
             }
-            function armOf(select: number, arm: number): number {
-                return childRegion(regions, regions.of.get(select) ?? 0, select, arm)
+            function homeOf(id: number, region: number): number {
+                const at = demands.get(id)
+                if (!at) return region
+                for (const r of at) {
+                    if (within(regions, region, r)) return r
+                }
+                return region
+            }
+            function armOf(region: number, select: number, arm: number): number {
+                return childRegion(regions, region, select, arm)
             }
             function leafOf(id: number): number {
                 for (let n = getNode(g, id); n?.op === NodeOp.after; n = getNode(g, id)) id = getRef(n, countIds(n) - 1)
@@ -9551,11 +9594,11 @@ function optimizeValueGraph(g: Graph, costs: lowering.TargetCosts) {
                 for (let i = 1; i < countIds(n); i++) if (!hasStructuredTail(g, getRef(n, i))) return false
                 return true
             }
-            function meetArms(select: number, n: GraphNode, continuation: Cover | undefined): Cover | undefined {
+            function meetArms(region: number, select: number, n: GraphNode, continuation: Cover | undefined): Cover | undefined {
                 let out: Cover | undefined
                 let first = true
                 for (let i = 1; i < countIds(n); i++) {
-                    const arm = scanRegion(armOf(select, i), getRef(n, i), continuation)
+                    const arm = scanRegion(armOf(region, select, i), getRef(n, i), continuation)
                     out = first ? arm : meetCovers(out, arm)
                     first = false
                 }
@@ -9577,7 +9620,7 @@ function optimizeValueGraph(g: Graph, costs: lowering.TargetCosts) {
                     cover = emptyCover()
                 } else if (tail?.op === NodeOp.select && structuredArms(tail)) {
                     terminal = leaf
-                    cover = meetArms(leaf, tail, continuation)
+                    cover = meetArms(homeOf(leaf, region), leaf, tail, continuation)
                 } else {
                     cover = continuation && copyCover(continuation)
                 }
@@ -9585,13 +9628,14 @@ function optimizeValueGraph(g: Graph, costs: lowering.TargetCosts) {
                     if (id === terminal) continue
                     const n = getNode(g, id)!
                     if (n.op === NodeOp.select) {
-                        cover = meetArms(id, n, cover)
+                        cover = meetArms(region, id, n, cover)
                         continue
                     }
                     if (PureOps.has(n.op) || CoverInert.has(n.op)) continue
                     cover ??= emptyCover()
                     if (n.op === NodeOp.store) {
-                        if (onStore) onStore(id, n, cover)
+                        const single = (demands.get(id)?.length ?? 1) === 1
+                        if (onStore && single) onStore(id, n, cover)
                         else coverStore(cover, b, n)
                         continue
                     }
@@ -12796,50 +12840,6 @@ export function armOnlyValues(g: Graph, root: number): Set<number> {
     return inside
 }
 
-type ArmDemand = Map<number, { every: Set<number>, arms: Set<number>[] }>
-
-function demanded(g: Graph, root: number, into: Set<number>, memo: ArmDemand, stop?: Set<number>): Set<number> {
-    const stack = [root]
-    while (stack.length) {
-        const x = stack.pop()!
-        if (!x || into.has(x) || stop?.has(x)) continue
-        into.add(x)
-        const n = getNode(g, x)
-        if (!n || n.op === NodeOp.block) continue
-        if (n.op === NodeOp.select) {
-            stack.push(getRef(n, 0))
-            for (const y of armDemand(g, x, memo, stop).every) into.add(y)
-            continue
-        }
-        for (const y of getArgIds(n)) if (y) stack.push(y)
-    }
-    return into
-}
-
-function armDemand(g: Graph, id: number, memo: ArmDemand, stop?: Set<number>): { every: Set<number>, arms: Set<number>[] } {
-    const known = memo.get(id)
-    if (known) return known
-    const n = getNode(g, id)!
-    const arms: Set<number>[] = []
-    let every: Set<number> | undefined
-    for (let i = 1; i < countIds(n) && (!every || every.size); i++) {
-        const arm = getRef(n, i) ? demanded(g, getRef(n, i), new Set(), memo, stop) : new Set<number>()
-        arms.push(arm)
-        if (!every) {
-            every = arm
-            continue
-        }
-        const both = new Set<number>()
-        for (const x of every) {
-            if (arm.has(x)) both.add(x)
-        }
-        every = both
-    }
-    const out = { every: every ?? new Set<number>(), arms }
-    memo.set(id, out)
-    return out
-}
-
 function leavesArm(g: Graph, n: GraphNode): boolean {
     return PureOps.has(n.op) || islandLoad(g, n)
 }
@@ -13091,6 +13091,14 @@ function reduceIndexChecks(g: Graph): boolean {
     let index: gn.GraphIndex | undefined
     let changed = false
     for (const [id, n] of nodeEntries(g)) {
+        if (n.op === NodeOp.or) {
+            const bound = eitherIndexTest(g, n)
+            if (!bound) continue
+            const unsigned = addNode(g, NodeOp.convert, [bound[0]], Types.u64)
+            putNode(g, id, NodeOp.ge, [unsigned, bound[1]], Types.bool)
+            changed = true
+            continue
+        }
         if (n.op !== NodeOp.select || countIds(n) !== 3 || !getRef(n, 0) || !getRef(n, 1) || !getRef(n, 2)) continue
         const inner = getNode(g, getRef(n, 2))!
         if (inner.op !== NodeOp.select || countIds(inner) !== 3 || !getRef(inner, 0) || !getRef(inner, 1) || !sameArm(g, getRef(inner, 1), getRef(n, 1), 3)) continue
@@ -13119,6 +13127,17 @@ function sameArm(g: Graph, a: number, b: number, depth: number): boolean {
         ids.push(ref && getRef(x, i) && sameArm(g, getRef(x, i), ref, depth - 1) ? getRef(x, i) : ref)
     }
     return nodeKey(g, x) === nodeKey(g, y, ids)
+}
+
+function eitherIndexTest(g: Graph, n: GraphNode): [subject: number, length: Operand] | undefined {
+    if (countIds(n) !== 2) return
+    if (!getRef(n, 0)) return
+    if (!getRef(n, 1)) return
+    const first = negativeTest(g, getRef(n, 0))
+    const bound = first ? lengthTest(g, getRef(n, 1)) : lengthTest(g, getRef(n, 0))
+    if (!bound) return
+    if ((first || negativeTest(g, getRef(n, 1))) !== bound[0]) return
+    return bound
 }
 
 function negativeTest(g: Graph, id: number): number {

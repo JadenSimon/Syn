@@ -36,7 +36,9 @@ import {
     FloatUnaryOps, rawOperand, rawContents, contextBound, internRaw, internedRaw, poolIndex, poolSlot, slotLiteral, slotRef, createLiteralPool, type LiteralPool, pushBlockParams, setBlockBody, setBlockConst, setBlockParam, setBlockParams, dirtyIndex, dirtyValues, graphIndex, indexedUsers, useSlot, type GraphIndex,
     inboundApplies, indexedValues, findValues, blockOps, holderOf, graphLayout, graphBytes, graphFloatsAt, readGraph, writeGraph, dominatorTree,
     graphLoops, type GraphLoops, graphRegions, type GraphRegions, stronglyConnected, mapTailPositions, tailOf, tailOrderings, tailPositions, tailRoots, type SelectPath, type TailPosition,
+    blockOrder, type RegionTree,
 } from './graph-node'
+import { armPlacements, splitArm } from './placement-flow'
 import { hostTarget, isFloatRegister, isSignedType, type Target } from './lowering'
 
 import type { CompiledSource, Construction, TraceSession } from './trace2'
@@ -880,6 +882,7 @@ function evaluateArithmetic(graph: Graph, n: GraphNode, id: number, operand: (i:
             case NodeOp.floor: return Math.floor(x)
             case NodeOp.ceil: return Math.ceil(x)
             case NodeOp.abs: return Math.abs(x)
+            case NodeOp.sqrt: return Math.sqrt(x)
             case NodeOp.eq: return BigInt(x === y ? 1 : 0)
             case NodeOp.ne: return BigInt(x !== y ? 1 : 0)
             case NodeOp.lt: return BigInt(x < y ? 1 : 0)
@@ -2516,6 +2519,7 @@ rt.bindSignature(rt.Op.slabHeads, rt.rt.slabHeads)
 rt.bind(rt.Op.slabHeads, { lower: (g, n, ctx) => ctx.slabHeads() })
 rt.bindSignature(rt.Op.pstackaddr, rt.rt.pstackaddr)
 rt.bind(rt.Op.pstackaddr, { lower: (g, n, ctx) => makeNode(g, NodeOp.decode, [getOperand(g, n, 2), { literal: ctx.pstackBase() }]) })
+rt.bind(rt.Op.sqrt, { lower: (g, n) => makeNode(g, NodeOp.sqrt, [getOperand(g, n, 2)], Types.f64) })
 rt.bind(rt.Op.clz32, {
     lower: (g, n, ctx) => {
         const word = ctx.add(makeNode(g, NodeOp.convert, [getOperand(g, n, 2)], Types.u32))
@@ -6236,14 +6240,92 @@ function inlineAllocations(program: ProgramGraph, symbol: number, clock: PhaseCl
 function inlineSites(program: ProgramGraph, symbol: number, sites: Iterable<number>, accept: (id: number, callee: number) => boolean): Graph | undefined {
     const source = program.units.get(symbol)!
     let graph: Graph | undefined
+    const picked = new Map<number, number>()
     for (const id of sites) {
         const callee = knownCallee(source, getNode(source, id)!)
         if (callee === undefined || !program.units.has(callee) || callee === symbol || program.noInline.has(callee) || !accept(id, callee)) continue
         graph ??= snapshotGraph(source)
+        picked.set(id, callee)
+    }
+    if (!graph) return
+    armCopies(graph, picked)
+    for (const [id, callee] of picked) {
         ledgerSplice(symbol, callee)
         splice(graph, id, program.units.get(callee)!)
     }
     return graph
+}
+function armCopies(graph: Graph, picked: Map<number, number>): void {
+    const homes = new Map<number, GraphBlock>()
+    const orders = new Map<GraphBlock, number[]>()
+    for (const b of graph.blocks) {
+        const order = blockOrder(graph, b)
+        if (!order.some(id => getNode(graph, id)?.op === NodeOp.select)) continue
+        orders.set(b, order)
+        for (const id of order) {
+            if (picked.has(id)) homes.set(id, b)
+        }
+    }
+    if (!homes.size) return
+    const known = new Map<GraphBlock, [RegionTree, Map<number, number[]>]>()
+    const work = [...picked.keys()].filter(id => homes.has(id))
+    while (work.length) {
+        const call = work.pop()!
+        const home = homes.get(call)!
+        let placement = known.get(home)
+        if (!placement) {
+            placement = armPlacements(graph, orders.get(home) ?? blockOrder(graph, home))
+            known.set(home, placement)
+        }
+        const [regions, placed] = placement
+        const at = placed.get(call)
+        if (!at) continue
+        if (at.length < 2) continue
+        const [select, slot] = splitArm(regions, at)
+        const n = getNode(graph, select)!
+        const fresh = copyPath(graph, getRef(n, slot), call)
+        putCopy(graph, select, n, withOperand(graph, n, slot, fresh.get(getRef(n, slot))!))
+        known.delete(home)
+        orders.delete(home)
+        for (const [id, twin] of fresh) {
+            const callee = picked.get(id)
+            if (callee === undefined) continue
+            picked.set(twin, callee)
+            homes.set(twin, home)
+            work.push(twin)
+        }
+        work.push(call)
+    }
+}
+function copyPath(graph: Graph, root: number, target: number): Map<number, number> {
+    const leads = new Map<number, boolean>()
+    function lead(id: number): boolean {
+        if (id === target) return true
+        if (!id) return false
+        const known = leads.get(id)
+        if (known !== undefined) return known
+        leads.set(id, false)
+        const n = getNode(graph, id)
+        if (!n) return false
+        if (n.op === NodeOp.block) return false
+        if (n.op === NodeOp.param) return false
+        const out = getArgIds(n).some(arg => lead(arg))
+        leads.set(id, out)
+        return out
+    }
+    const fresh = new Map<number, number>()
+    function copy(id: number): number {
+        if (!lead(id)) return id
+        const known = fresh.get(id)
+        if (known !== undefined) return known
+        const n = getNode(graph, id)!
+        const twin = newId(graph)
+        fresh.set(id, twin)
+        setNode(graph, twin, copyNode(graph, n, getOperands(graph, n).map(x => typeof x === 'number' ? copy(x) : x)))
+        return twin
+    }
+    copy(root)
+    return fresh
 }
 function canInline(graph: Graph): boolean {
     return !isJumbo(graph) && !reachable(graph).some(n => n.op === NodeOp.alloca || n.op === NodeOp.frameAddress)

@@ -107,6 +107,8 @@ interface TraceCtx {
     params: number[]
     constants: Constants
     hosts: Hosts
+    globalHosts: Map<number, string>
+    globalCells: Map<number, string>
     parent: Parent | undefined
     frame: Frame | undefined
 }
@@ -162,6 +164,7 @@ export function fastTrace(source: CompiledSource, opts: TraceOptions): FastTrace
         root: 0, params: [],
         constants: { kind: [], value: [] },
         hosts: { values: [], index: new Map(), cells: [] },
+        globalHosts: new Map(), globalCells: new Map(),
         parent: undefined, frame: undefined,
     }
     return runtime.tracer.inactive(traceSource)
@@ -344,6 +347,13 @@ function constant(index: number): void {
     got.value = constants.value[index]
 }
 
+function globalBinding(name: string): void {
+    fromHost(hostBinding(name))
+    if (captureName(name)) return
+    if (got.kind === Kind.Host) C.globalHosts.set(got.value, name)
+    if (got.kind === Kind.Cell && objectCell(got.value)) C.globalCells.set(got.value, name)
+}
+
 function resolveConstant(index: number): void {
     const kind = C.source.compiled.constantKinds[index]
     const value = C.source.compiled.constants[index]
@@ -358,7 +368,7 @@ function resolveConstant(index: number): void {
         got.value = heap.undefinedHandle
         return
     }
-    if (kind === bytecode.ConstantKind.late_bound) return fromHost(hostBinding(value as string))
+    if (kind === bytecode.ConstantKind.late_bound) return globalBinding(value as string)
     fromWord(heap.constantAt(parent().bytecode, index as u32))
     if (got.kind !== Kind.Cell || !C.self || heap.isOddballHandle(got.value as Handle)) return
     if (heap.functionBytecode(heap.deref(got.value as Handle)) !== C.parent!.fn) return
@@ -460,7 +470,7 @@ function binary(name: string, ak: number, av: number, bk: number, bv: number): v
     const op = gn.nodeOp(name)
     if (op === NodeOp.div && numeric(ak) && numeric(bk)) return setAcc(Kind.Number, av / bv)
     if (op === NodeOp.div) return setAcc(Kind.Node, node(NodeOp.rt, [refSlot(looseNil()), literalSlot(C.runtime, RtOp.div), slotOf(ak, av), slotOf(bk, bv)]))
-    if (numeric(ak) && numeric(bk)) return setAcc(lowering2.CompareOps.has(op) ? Kind.Bool : Kind.Number, fold(name, [av, bv]))
+    if (numeric(ak) && numeric(bk) && bytecode.foldsExactly(name, av, bv)) return setAcc(lowering2.CompareOps.has(op) ? Kind.Bool : Kind.Number, fold(name, [av, bv]))
     setAcc(Kind.Node, node(op, [slotOf(ak, av), slotOf(bk, bv)], lowering2.CompareOps.has(op) ? Types.bool : Types.unknown_number))
 }
 
@@ -489,7 +499,7 @@ function logicalNot(negate: boolean): void {
 }
 
 function unary(name: string): void {
-    if (numeric(accKind())) return setAcc(Kind.Number, fold(name, [accValue()]))
+    if (numeric(accKind()) && bytecode.foldsExactly(name, accValue(), 0)) return setAcc(Kind.Number, fold(name, [accValue()]))
     setAcc(Kind.Node, node(gn.nodeOp(name), [accSlot()]))
 }
 
@@ -628,6 +638,17 @@ function frozenRead(kind: number, value: number, key: number): boolean {
     return true
 }
 
+function builtinMember(kind: number, value: number, key: number): void {
+    if (slotRef(key)) return
+    const name = kind === Kind.Host ? C.globalHosts.get(value) : kind === Kind.Cell ? C.globalCells.get(value) : undefined
+    if (name === undefined) return
+    const handle = slotLiteral(C.runtime, key) as Handle
+    if (kind === Kind.Cell && heap.getPropertyDescriptor(heap.deref(value as Handle), handle)) return
+    const hostName = kind === Kind.Host ? hostKey(handle) : undefined
+    if (kind === Kind.Host && (hostName === undefined || hostName in C.hosts.values[value])) return
+    throw `fast-trace: ${name}${heap.describeKey(handle)} is not implemented by the builtin [${C.name}]`
+}
+
 function objectCell(value: number): boolean {
     if (heap.isOddballHandle(value as Handle)) return false
     const target = heap.deref(value as Handle)
@@ -701,6 +722,7 @@ function tupleRead(key: number): boolean {
 function getProp(key: number): void {
     if (frozenRead(accKind(), accValue(), key)) return
     if (tupleRead(key)) return
+    builtinMember(accKind(), accValue(), key)
     const object = accKind() === Kind.Node ? refSlot(accValue()) : slotOf(accKind(), accValue())
     setAcc(Kind.Node, effect(NodeOp.getProp, [object, key]))
 }
@@ -1222,6 +1244,12 @@ function zeroWhenFalsy(id: number, n: lowering2.GraphNode): boolean {
     return type !== Types.unknown && type !== Types.vm_value
 }
 
+function mayBeSignedZero(n: lowering2.GraphNode | undefined): boolean {
+    if (!n || !gn.typeSlots(n.op) || n.op === NodeOp.param) return true
+    const type = gn.typeOf(n)
+    return type === Types.f64 || type === Types.f32 || type === Types.f16 || type === Types.unknown || type === Types.vm_value
+}
+
 function boolTyped(n: lowering2.GraphNode): boolean {
     return (gn.typeSlots(n.op) > 0 && gn.typeOf(n) === Types.bool) || truthOp(n)
 }
@@ -1245,8 +1273,9 @@ function branchRegisters(from: Registers, cond: number): Registers[] {
         const value = a && !b ? getLiteral(C.runtime, test, 1) : getLiteral(C.runtime, test, 0)
         const n = id ? getNode(C.runtime, id) : undefined
         const kind = n && boolTyped(n) && (value === 0 || value === 1) ? Kind.Bool : Kind.Number
-        if (id && test.op === NodeOp.eq) yes = narrowed(yes, id, value, kind)
-        if (id && test.op === NodeOp.ne) no = narrowed(no, id, value, kind)
+        const pinned = value !== 0 || !mayBeSignedZero(n)
+        if (id && pinned && test.op === NodeOp.eq) yes = narrowed(yes, id, value, kind)
+        if (id && pinned && test.op === NodeOp.ne) no = narrowed(no, id, value, kind)
     }
     const tested = test && truthOp(test)
     if (tested && getLiteral(C.runtime, test!, 1) === RtOp.falsy) yes = narrowed(yes, getRef(test!, 2), 0, Kind.Bool)
@@ -1750,8 +1779,12 @@ function assembleGraph(result: number, bodies: Map<number, Merge>): lowering2.Gr
     return graph
 }
 
+function captureName(name: string): boolean {
+    return name.startsWith('$') && name[1] !== '$'
+}
+
 function hostBinding(name: string): any {
-    if (name.startsWith('$') && name[1] !== '$') {
+    if (captureName(name)) {
         const capture = C.captures?.[Number(name.slice(1))]
         if (capture === Symbol) return heap.symbolConstants
         if (capture === intrinsics.Intrinsics) return C.session.moduleContext.Intrinsics
