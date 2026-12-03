@@ -8711,13 +8711,13 @@ function createTracer(binder: Binder, linker: Linker, image: ProgramImage, facts
             putNode(graph, id, NodeOp.heapHandle, [{ literal: engineArrayOf(cell) }])
         }
     }
-    function freshCellOf(traced: FastTraced, ref: number): u32 | undefined {
+    function freshCellOf(traced: Traced, ref: number): u32 | undefined {
         const n = getNode(traced.graph, tailOf(traced.graph, ref))
         if (n?.op !== NodeOp.heapHandle || getRef(n, 0)) return
         const cell = getLiteral(traced.graph, n, 0) as u32
-        return traced.allocations.has(cell) ? cell : undefined
+        return traced.allocations?.has(cell) ? cell : undefined
     }
-    function freshShapes(traced: FastTraced): Map<u32, Map<number, intrinsics.Handle | undefined>> {
+    function freshShapes(traced: Traced): Map<u32, Map<number, intrinsics.Handle | undefined>> {
         const graph = traced.graph
         const shapes = new Map<u32, Map<number, intrinsics.Handle | undefined>>()
         for (const [id, n] of nodeEntries(graph)) {
@@ -8733,24 +8733,67 @@ function createTracer(binder: Binder, linker: Linker, image: ProgramImage, facts
         }
         return shapes
     }
-    function keysAt(traced: FastTraced, shapes: Map<u32, Map<number, intrinsics.Handle | undefined>>, cell: u32, token: number): intrinsics.Handle[] | undefined {
+    function agreedKeys(lists: (intrinsics.Handle[] | undefined)[]): intrinsics.Handle[] | undefined {
+        const first = lists[0]
+        if (!first) return
+        for (const list of lists) {
+            if (!list) return
+            if (list.length !== first.length) return
+            if (list.some((key, i) => key !== first[i])) return
+        }
+        return first
+    }
+    function keysAt(traced: Traced, shapes: Map<u32, Map<number, intrinsics.Handle | undefined>>, cell: u32, token: number): intrinsics.Handle[] | undefined {
         const graph = traced.graph
-        const allocation = traced.allocations.get(cell)
+        const allocation = traced.allocations?.get(cell)
         const defined = [...allocation?.accessors?.values() ?? []]
         const hidden = defined.flatMap(key => [heap.storedAccessorSlotKey(key, false), heap.storedAccessorSlotKey(key, true)])
-        const keys = heap.enumerableKeys(heap.deref(cell as intrinsics.Handle)).filter(key => !defined.includes(key))
-        if (!allocation) return keys
+        const initial = heap.enumerableKeys(heap.deref(cell as intrinsics.Handle)).filter(key => !defined.includes(key))
+        if (!allocation) return initial
         const writes = shapes.get(cell)
-        const seen = new Set<number>()
-        function preceding(id: number): boolean {
+        const entries = new Map<number, intrinsics.Handle[] | undefined>()
+        let arrivals: Map<number, [from: number, tokens: number[]][]> | undefined
+        function walked(tokens: number[]): intrinsics.Handle[] | undefined {
+            const keys = initial.slice()
+            const seen = new Set<number>()
+            for (const t of tokens) {
+                if (!preceding(t, keys, seen)) return
+            }
+            return keys
+        }
+        function entry(block: number): intrinsics.Handle[] | undefined {
+            if (entries.has(block)) return entries.get(block)
+            entries.set(block, undefined)
+            arrivals ??= blockArrivals(graph)
+            const lists = (arrivals.get(block) ?? []).map(([from, tokens]) => tokens.length ? walked(tokens) : from ? entry(from) : undefined)
+            const result = lists.length ? agreedKeys(lists) : initial
+            entries.set(block, result)
+            return result
+        }
+        function exited(n: GraphNode): intrinsics.Handle[] | undefined {
+            const lists = regionRets(graph, n).map(ret => {
+                const m = getNode(graph, ret)!
+                return getRef(m, 0) ? walked([getRef(m, 0)]) : entry(getRef(m, 2))
+            })
+            return agreedKeys(lists)
+        }
+        function merged(keys: intrinsics.Handle[], before: intrinsics.Handle[] | undefined): boolean {
+            if (!before) return false
+            for (const key of before) {
+                if (!keys.includes(key)) keys.push(key)
+            }
+            return true
+        }
+        function preceding(id: number, keys: intrinsics.Handle[], seen: Set<number>): boolean {
             if (!id || id === allocation!.token || seen.has(id)) return true
             seen.add(id)
             const n = getNode(graph, id)
             if (!n) return false
-            if (n.op === NodeOp.startOf) return true
+            if (n.op === NodeOp.startOf) return merged(keys, entry(getRef(n, 0)))
+            if (n.op === NodeOp.inlined) return merged(keys, exited(n))
             if (n.op === NodeOp.after) {
                 for (let i = 0; i < countIds(n); i++) {
-                    if (!preceding(getRef(n, i))) return false
+                    if (!preceding(getRef(n, i), keys, seen)) return false
                 }
                 const accessor = allocation!.accessors?.get(id)
                 if (accessor !== undefined && !keys.includes(accessor)) keys.push(accessor)
@@ -8758,7 +8801,7 @@ function createTracer(binder: Binder, linker: Linker, image: ProgramImage, facts
             }
             if (n.op === NodeOp.param || n.op === NodeOp.apply || n.op === NodeOp.select || rt.calleeSlot(graph, n) >= 0) return false
             if (!OrderedValues.has(n.op)) return true
-            if (!preceding(getRef(n, 0))) return false
+            if (!preceding(getRef(n, 0), keys, seen)) return false
             if (!writes?.has(id)) return true
             const key = writes.get(id)
             if (rt.isDelete(graph, n)) {
@@ -8781,17 +8824,10 @@ function createTracer(binder: Binder, linker: Linker, image: ProgramImage, facts
             }
             return true
         }
-        return preceding(token) ? keys : undefined
+        const keys = initial.slice()
+        return preceding(token, keys, new Set()) ? keys : undefined
     }
-    function presenceAt(traced: FastTraced, cell: u32, token: number, key: intrinsics.Handle): boolean | undefined {
-        const graph = traced.graph
-        const start = traced.allocations.get(cell)?.token
-        if (start === undefined) return
-        const accessors = traced.allocations.get(cell)!.accessors
-        const absent = 0
-        const present = 1
-        const unknown = 2
-        const pending = 3
+    function blockArrivals(graph: Graph): Map<number, [from: number, tokens: number[]][]> {
         const arrivals = new Map<number, [from: number, tokens: number[]][]>()
         const inlinedFrom = new Map<number, number>()
         function arrive(from: number, body: number): void {
@@ -8819,6 +8855,35 @@ function createTracer(binder: Binder, linker: Linker, image: ProgramImage, facts
             }
         }
         for (const id of regions) if (!arrived.has(id)) arrive(0, getRef(getNode(graph, id)!, 0))
+        return arrivals
+    }
+    function regionRets(graph: Graph, n: GraphNode): number[] {
+        const rets: number[] = []
+        const seen = new Set<number>()
+        const work = [getRef(n, 0)]
+        while (work.length) {
+            const id = work.pop()!
+            if (!id || seen.has(id)) continue
+            seen.add(id)
+            const m = getNode(graph, id)
+            if (!m || m.op === NodeOp.inlined) continue
+            if (m.op === NodeOp.ret) rets.push(id)
+            else if (m.op === NodeOp.after) work.push(getRef(m, countIds(m) - 1))
+            else if (m.op === NodeOp.select) for (let i = 1; i < countIds(m); i++) work.push(getRef(m, i))
+            else if (m.op === NodeOp.apply) work.push(getBlock(graph, getRef(m, 0))!.bodyId)
+        }
+        return rets
+    }
+    function presenceAt(traced: FastTraced, cell: u32, token: number, key: intrinsics.Handle): boolean | undefined {
+        const graph = traced.graph
+        const start = traced.allocations.get(cell)?.token
+        if (start === undefined) return
+        const accessors = traced.allocations.get(cell)!.accessors
+        const absent = 0
+        const present = 1
+        const unknown = 2
+        const pending = 3
+        const arrivals = blockArrivals(graph)
         function own(object: number): boolean {
             const target = getNode(graph, tailOf(graph, object))
             return target?.op === NodeOp.heapHandle && !getRef(target, 0) && getLiteral(graph, target, 0) === cell
@@ -8871,22 +8936,8 @@ function createTracer(binder: Binder, linker: Linker, image: ProgramImage, facts
             return result
         }
         function inlinedState(n: GraphNode): number {
-            const rets: number[] = []
-            const seen = new Set<number>()
-            const work = [getRef(n, 0)]
-            while (work.length) {
-                const id = work.pop()!
-                if (!id || seen.has(id)) continue
-                seen.add(id)
-                const m = getNode(graph, id)
-                if (!m || m.op === NodeOp.inlined) continue
-                if (m.op === NodeOp.ret) rets.push(id)
-                else if (m.op === NodeOp.after) work.push(getRef(m, countIds(m) - 1))
-                else if (m.op === NodeOp.select) for (let i = 1; i < countIds(m); i++) work.push(getRef(m, i))
-                else if (m.op === NodeOp.apply) work.push(getBlock(graph, getRef(m, 0))!.bodyId)
-            }
             let result = -1
-            for (const ret of rets) {
+            for (const ret of regionRets(graph, n)) {
                 const m = getNode(graph, ret)!
                 const next = getRef(m, 0) ? at(getRef(m, 0)) : entry(getRef(m, 2))
                 if (result >= 0 && next !== result) return unknown
@@ -8988,6 +9039,13 @@ function createTracer(binder: Binder, linker: Linker, image: ProgramImage, facts
             }
         }
         return props.size > 0
+    }
+    function copyOrder(traced: Traced, assign: number): intrinsics.Handle[] | undefined {
+        const n = getNode(traced.graph, assign)
+        if (!n) return
+        const cell = freshCellOf(traced, getRef(n, 3))
+        if (cell === undefined) return
+        return keysAt(traced, freshShapes(traced), cell, getRef(n, 0))
     }
     function ownProperties(traced: FastTraced): void {
         const graph = traced.graph
@@ -10372,7 +10430,7 @@ function createTracer(binder: Binder, linker: Linker, image: ProgramImage, facts
         return state.traced!.graph
     }
     binder.traceWith(traceUnit)
-    return { tracedOf, stateOf, lowerPanics, engineElements, heapValue, companions, checkInlinedReads, foldStatics, fixedSlot, reachableNodes }
+    return { tracedOf, stateOf, lowerPanics, engineElements, heapValue, companions, checkInlinedReads, foldStatics, fixedSlot, reachableNodes, copyOrder }
 }
 
 type Tracer = ReturnType<typeof createTracer>
@@ -10763,7 +10821,7 @@ function planNarrowFields(inst: Instantiations, units: Map<Function, PlannedUnit
     return out
 }
 
-function planShapeTags(inst: Instantiations, units: Map<Function, PlannedUnit[]>, graphOf: (fn: Function) => Graph, fieldKey: (name: string) => intrinsics.Handle | undefined, taggable: (sig: ShapeSignature) => boolean): Map<string, number> {
+function planShapeTags(inst: Instantiations, units: Map<Function, PlannedUnit[]>, graphOf: (fn: Function) => Graph, fieldKey: (name: string) => intrinsics.Handle | undefined, taggable: (sig: ShapeSignature) => boolean, accessorAt: (sig: ShapeSignature, key: intrinsics.Handle) => string): Map<string, number> {
     function shapesOf(rep: Rep | undefined): string[] | undefined {
         if (!rep) return
         const objects = objectRep(rep)
@@ -10829,6 +10887,7 @@ function planShapeTags(inst: Instantiations, units: Map<Function, PlannedUnit[]>
             const sig = inst.shapes.get(target)!
             if (fieldAt(sig, key) !== at) return false
             if (at < 0 && inherited(sig, key) !== inherited(first, key)) return false
+            if (at < 0 && accessorAt(sig, key) !== accessorAt(first, key)) return false
             if (at < 0 && constantAt(sig, key) !== constantAt(first, key)) return false
             for (let i = 0; i <= at; i++) {
                 if (sig.fields[i][0] !== first.fields[i][0] || !equivalentRep(sig.fields[i][1], first.fields[i][1])) return false
@@ -13767,7 +13826,7 @@ function printDrops(ends: Lifetimes, placed: number, answered: number): void {
 
 function createResolver(binder: Binder, tracer: Tracer, plan: ShapePlan, planned: Planned, reps: Representations, facts: Facts, clock: PhaseClock, wordsSlot: (words: number[]) => number, slabShapes: Set<intrinsics.Handle>, countedSites: Map<PlannedUnit, Map<number, number>>) {
     const { session, functions, unitOf, originOf, constructsOutOfLine, link, isRoot, sourceOfLinked, usesReceiver, thisParamOf, calleeOf, codeOf, boundTarget, graphOf } = binder
-    const { tracedOf, stateOf, reachableNodes } = tracer
+    const { tracedOf, stateOf, reachableNodes, copyOrder } = tracer
     const slabIds = new Set<string>()
     for (const [id, shape] of plan.shapes) if (slabShapes.has(shape)) slabIds.add(id)
     const layouts: propertyEval.LayoutTable = { codecs: facts, fixedCodecs: new Set([...plan.shapes.values(), ...planned.frames.values(), ...plan.statics.viewed]), refinements: plan.embedded.fields, bits: plan.bits, fixed: plan.fixedFields, erased: plan.erasedFields, views: plan.closureViews, codes: plan.closureCodes, absent: plan.absentKeys }
@@ -14089,6 +14148,7 @@ function createResolver(binder: Binder, tracer: Tracer, plan: ShapePlan, planned
             session, frames: frameShapes, params, layouts, answers: local ? plannedAnswers(local.unit, local.nodes) : undefined, embedded: embeddedSites(plannedUnit, traced.graph),
             calls: site => plannedCall(traced.graph, fn, local, bound, site), dynamic, wrapped, allocationShapes, readonly: plan.statics.readonly, statics: plan.statics.placed, allocations: traced.allocations, rawReturns: abiOf(fn).mode !== 'encoded',
             contextShape: planned.contexts.get(fn), unionParams: unionParamBases(fn), bound: cold, forwardedKey, tupleKeys, wordsSlot, stacks: plannedUnit && planned.pstacks.targets.get(plannedUnit), slab: slabShapes, counted: plannedUnit && countedSites.get(plannedUnit),
+            copyOrder: assign => copyOrder(traced, assign),
         })
         if (regions) placePstackCallMarkers(result.graph, regions)
         plannedFunctionCalls(result.graph)
@@ -14936,7 +14996,21 @@ function planShapes(types: ValueTypes, binder: Binder, tracer: Tracer, host: Acc
             }
         }
     }
-    const shapeTags = planShapeTags(inst, plan, fn => binder.graphOf(fn), fieldKey, sig => sig.members.every(m => !types.objects[m].native || types.objects[m].function !== undefined || taggableClosure(m)))
+    function accessorAt(sig: ShapeSignature, key: intrinsics.Handle): string {
+        for (const m of sig.members) {
+            const object = types.objects[m]
+            if (object.constant) continue
+            if (object.native) continue
+            if (object.state === undefined) continue
+            const own = heap.getOwnProperty(object.state, key)
+            if (!own) continue
+            const d = heap.FullPropertyDescriptor(heap.resolveHeapCell(own))
+            const halves = d.flags & (heap.PropFlags.has_getter | heap.PropFlags.has_setter)
+            if (halves) return `${halves} ${d.slot0} ${d.slot1}`
+        }
+        return ''
+    }
+    const shapeTags = planShapeTags(inst, plan, fn => binder.graphOf(fn), fieldKey, sig => sig.members.every(m => !types.objects[m].native || types.objects[m].function !== undefined || taggableClosure(m)), accessorAt)
     if (flags.has('plan')) for (const [id, tag] of shapeTags) console.log('SHAPE-TAG', id, tag)
     for (const id of new Set([...shapeTags.keys(), ...inst.unioned])) {
         for (const m of inst.shapes.get(id)!.members) {
