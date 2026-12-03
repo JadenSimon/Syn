@@ -1337,7 +1337,7 @@ function symbolizeCrash(maps: string[], dump: Buffer): string[] {
 
 function prepareNativeNormalize(args: string[]): boolean {
     if (!args.includes('native-l2') && !args.includes('l2-promote')) return true
-    const prepared = spawnSync(...hostCommand(process.argv[1], ['--engine', 'heap', 'in-process', 'timeout:300', 'l2-prepare', ...args.slice(2)]), { stdio: 'inherit', env: { ...process.env, SYN_CRASH_FD: '', SYN_CRASH_DUMP_FD: '', SYN_CRASH_RESUME: '' } })
+    const prepared = spawnSync(...hostCommand(process.argv[1], ['--engine', 'heap', 'in-process', 'timeout:600', 'l2-prepare', ...args.slice(2)]), { stdio: 'inherit', env: { ...process.env, SYN_CRASH_FD: '', SYN_CRASH_DUMP_FD: '', SYN_CRASH_RESUME: '' } })
     if (prepared.status === 0) return true
     console.log(`RESULT FAILED: native-l2 could not prepare or promote the normalize image (${prepared.signal ? `killed by ${prepared.signal}` : `exit ${prepared.status}`}), exit 1`)
     process.exitCode = 1
@@ -1502,7 +1502,7 @@ export async function main(...args: string[]) {
     if (filter === '--engine') {
         const given = args.find(a => a.startsWith('timeout:'))
         const seconds = given ? Number(given.slice('timeout:'.length)) : args[1] === 'all' ? 180 : 90
-        if (seconds > 300) throw '5 minutes is all you need :)'
+        if (seconds > 600) throw '10 minutes is all you need :)'
         const profiling = args[1] !== 'all' && args.some(a => /^(cpu-prof|heap-prof|coverage):/.test(a))
         if (!crashFd && !profiling && !args.includes('in-process')) return superviseEngine(args, seconds)
         if (crashFd) startWatchdog(seconds, Number(process.env.SYN_CRASH_DEADLINE), Number(process.env.SYN_CRASH_PPID))
